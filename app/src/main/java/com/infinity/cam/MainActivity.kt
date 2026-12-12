@@ -18,6 +18,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.*
 import android.hardware.camera2.params.MeteringRectangle
@@ -56,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var tv: TextureView
     private lateinit var gridView: View
     private lateinit var focusRing: View
+    private lateinit var lensRow: LinearLayout
     private lateinit var drawer: LinearLayout
     private lateinit var proPanel: LinearLayout
     private lateinit var flashChip: TextView
@@ -64,12 +66,15 @@ class MainActivity : Activity() {
     private lateinit var shutterInner: View
     private lateinit var recTv: TextView
     private lateinit var countTv: TextView
+    private lateinit var procTv: TextView
     private lateinit var whiteFlash: View
     private lateinit var viewer: FrameLayout
     private lateinit var vImg: ImageView
     private lateinit var vVid: VideoView
     private lateinit var vCount: TextView
     private val modeViews = mutableListOf<TextView>()
+    private val idChips = HashMap<String, TextView>()
+    private val lensChips = HashMap<String, TextView>()
     private var zoomSeek: SeekBar? = null
 
     private var cam: CameraDevice? = null
@@ -85,17 +90,27 @@ class MainActivity : Activity() {
     private var infoLogged = false
     private var camId = "0"
 
-    private var mode = 1 // 0 video, 1 photo, 2 portrait
+    private var mode = 1 // 0 video, 1 photo, 2 portrait, 3 night
     private var fullRes = true; private var raw = true; private var hdr = true; private var ai = true
-    private var beauty = false; private var grid = false; private var qr = false
+    private var hq = false; private var beauty = false; private var grid = false; private var qr = false
     private var timer = 0; private var flash = 0; private var ratio = 0
     private var pro = false; private var manual = false
-    private var zoom = 1f; private var evPct = 50; private var isoPct = 20; private var expPct = 40; private var focusPct = 0
+    private var zoom = 1f; private var evPct = 50; private var isoPct = 0; private var expPct = 50; private var focusPct = 0
+    private var isoSeek: SeekBar? = null; private var expSeek: SeekBar? = null
+    @Volatile private var lastIso = 0; @Volatile private var lastExp = 0L
+    private val prevCb = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(se: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }; res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
+        }
+    }
     private var vq = 0; private var vfps = 30
+    private var devRot = 0
     private var focusRegion: MeteringRectangle? = null
     private var counting = false; private var qrBusy = false
     private var rawImage: Image? = null
     private var rawResult: TotalCaptureResult? = null
+    private val burstBuf = ArrayList<ByteArray>()
+    @Volatile private var burstTarget = 0
     private var items = listOf<Media>(); private var idx = 0; private var vScale = 1f
     private var keyCache: Pair<String, List<String>>? = null
     private val seenErr = HashSet<String>()
@@ -105,6 +120,16 @@ class MainActivity : Activity() {
     private val bg = Handler(HandlerThread("cam").also { it.start() }.looper)
     private val snd = MediaActionSound()
     private val YEL = Color.parseColor("#FFC107")
+    private val reprep = Runnable { if (mode == 0 && !recording) startSession() }
+    private val orient by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(o: Int) {
+                if (o == ORIENTATION_UNKNOWN) return
+                val n = ((o + 45) / 90 * 90) % 360
+                if (n != devRot) { devRot = n; if (mode == 0 && !recording) { ui.removeCallbacks(reprep); ui.postDelayed(reprep, 700) } }
+            }
+        }
+    }
 
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
     private fun stamp() = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -129,8 +154,8 @@ class MainActivity : Activity() {
         if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
     }
     override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) { openCam(); refreshThumb() }
-    override fun onResume() { super.onResume(); if (tv.isAvailable) openCam(); refreshThumb(); if (qr) scheduleQr() }
-    override fun onPause() { if (recording) stopRecording(false); closeCam(); super.onPause() }
+    override fun onResume() { super.onResume(); orient.enable(); if (tv.isAvailable) openCam(); refreshThumb(); if (qr) scheduleQr() }
+    override fun onPause() { orient.disable(); if (recording) stopRecording(false); closeCam(); super.onPause() }
     override fun onKeyDown(k: Int, e: KeyEvent): Boolean {
         if ((k == KeyEvent.KEYCODE_VOLUME_UP || k == KeyEvent.KEYCODE_VOLUME_DOWN) && e.repeatCount == 0) { onShutter(); return true }
         return super.onKeyDown(k, e)
@@ -142,12 +167,25 @@ class MainActivity : Activity() {
         else super.onBackPressed()
     }
 
-    // ================= UI =================
-    private fun chip(t: String, on: Boolean = false, f: (TextView) -> Unit): TextView = TextView(this).apply {
-        text = t; textSize = 13f; gravity = Gravity.CENTER; setPadding(dp(12), dp(7), dp(12), dp(7))
-        setTextColor(if (on) YEL else Color.WHITE); setOnClickListener { f(this) }
-    }
+    // ================= UI (minimal / modern) =================
     private fun rounded(c: Int, r: Int) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+    private fun paint(t: TextView, on: Boolean) {
+        t.setTextColor(if (on) Color.BLACK else Color.WHITE)
+        t.background = rounded(if (on) YEL else Color.parseColor("#33FFFFFF"), 18)
+    }
+    private fun chip(t: String, on: Boolean = false, f: (TextView) -> Unit): TextView = TextView(this).apply {
+        text = t; textSize = 12.5f; gravity = Gravity.CENTER; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(13), dp(7), dp(13), dp(7)); paint(this, on); setOnClickListener { f(this) }
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+    }
+    private fun glyph(t: String, f: (TextView) -> Unit): TextView = TextView(this).apply {
+        text = t; textSize = 20f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+        setPadding(dp(12), dp(6), dp(12), dp(6)); setOnClickListener { f(this) }
+    }
+    private fun paintMode(t: TextView, on: Boolean) {
+        t.setTextColor(if (on) YEL else Color.parseColor("#B3FFFFFF"))
+        t.typeface = Typeface.create("sans-serif-medium", if (on) Typeface.BOLD else Typeface.NORMAL)
+    }
     private fun row(vararg v: View): View = HorizontalScrollView(this).apply {
         isHorizontalScrollBarEnabled = false
         addView(LinearLayout(this@MainActivity).apply { v.forEach { addView(it) } })
@@ -157,7 +195,12 @@ class MainActivity : Activity() {
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val w = resources.displayMetrics.widthPixels
 
-        stage = FrameLayout(this)
+        stage = FrameLayout(this).apply {
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(22).toFloat()) }
+            }
+        }
         tv = TextureView(this)
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, a: Int, b: Int) { openCam() }
@@ -181,9 +224,20 @@ class MainActivity : Activity() {
             alpha = 0f
         }
         stage.addView(focusRing, FrameLayout.LayoutParams(dp(70), dp(70)))
-        root.addView(stage, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = dp(84) })
+        // lens switcher
+        lensRow = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        val ids = allIds()
+        listOf("21" to "0.6x", "0" to "1x", "22" to "MACRO").filter { it.first in ids }.forEach { (id, label) ->
+            val c = chip(label) { switchCam(id) }; lensChips[id] = c; lensRow.addView(c)
+        }
+        stage.addView(lensRow, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(8) })
+        procTv = TextView(this).apply {
+            text = "Processing…"; setTextColor(Color.WHITE); textSize = 15f; setPadding(dp(18), dp(10), dp(18), dp(10))
+            background = rounded(Color.parseColor("#CC000000"), 20); visibility = View.GONE
+        }
+        stage.addView(procTv, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        root.addView(stage, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(96) })
 
-        // gestures: pinch zoom + tap to focus
         val sgd = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean { setZoom(zoom * d.scaleFactor); return true }
         })
@@ -193,64 +247,59 @@ class MainActivity : Activity() {
         tv.setOnTouchListener { _, e -> sgd.onTouchEvent(e); gd.onTouchEvent(e); true }
 
         // top bar
-        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(30), dp(8), 0) }
+        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), dp(30), dp(10), 0) }
         flashChip = chip("⚡ OFF") { flash = (flash + 1) % 3; refreshUi(); restartPreview() }
         proChip = chip("PRO") { pro = !pro; refreshUi() }
-        top.addView(chip("⚙") { showSettings() })
+        top.addView(glyph("⚙") { showSettings() })
         top.addView(flashChip)
         top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        top.addView(chip("⌄") { toggleDrawer() })
+        top.addView(glyph("⌄") { toggleDrawer() })
         top.addView(proChip)
-        root.addView(top, FrameLayout.LayoutParams(-1, dp(84), Gravity.TOP))
+        root.addView(top, FrameLayout.LayoutParams(-1, dp(96), Gravity.TOP))
 
-        // drawer (animated) - photo options / video resolutions
         drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = rounded(Color.parseColor("#E6101010"), 18); visibility = View.GONE; alpha = 0f
+            background = rounded(Color.parseColor("#F0141414"), 22); visibility = View.GONE; alpha = 0f
         }
-        root.addView(drawer, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(10), dp(84), dp(10), 0) })
+        root.addView(drawer, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(10), dp(92), dp(10), 0) })
 
-        // pro panel
         proPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = rounded(Color.parseColor("#B0101010"), 16); visibility = View.GONE
+            background = rounded(Color.parseColor("#E6141414"), 20); visibility = View.GONE
         }
         root.addView(proPanel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(10), 0, dp(10), dp(190)) })
         buildPro()
 
-        recTv = TextView(this).apply {
-            setTextColor(Color.parseColor("#FF5252")); textSize = 16f; visibility = View.GONE; gravity = Gravity.CENTER
-        }
-        root.addView(recTv, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(92) })
+        recTv = TextView(this).apply { setTextColor(Color.parseColor("#FF5252")); textSize = 16f; visibility = View.GONE; gravity = Gravity.CENTER }
+        root.addView(recTv, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { topMargin = dp(100) })
         countTv = TextView(this).apply { setTextColor(Color.WHITE); textSize = 96f; gravity = Gravity.CENTER; visibility = View.GONE }
         root.addView(countTv, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
 
-        // bottom
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
         val modes = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        listOf("VIDEO", "PHOTO", "PORTRAIT").forEachIndexed { i, m ->
-            val t = chip(m) { setMode(i) }; modeViews.add(t); modes.addView(t)
+        listOf("VIDEO", "PHOTO", "PORTRAIT", "NIGHT").forEachIndexed { i, m ->
+            val t = TextView(this).apply { text = m; textSize = 13f; setPadding(dp(14), dp(8), dp(14), dp(8)); setOnClickListener { setMode(i) } }
+            modeViews.add(t); modes.addView(t)
         }
         bottom.addView(modes)
         val row = RelativeLayout(this)
         thumb = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.DKGRAY, 10)
-            clipToOutline = true
+            scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.DKGRAY, 12); clipToOutline = true
             outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(10).toFloat()) }
+                override fun getOutline(v: View, o: Outline) { o.setRoundRect(0, 0, v.width, v.height, dp(12).toFloat()) }
             }
             setOnClickListener { openViewer() }
         }
         row.addView(thumb, RelativeLayout.LayoutParams(dp(54), dp(54)).apply { addRule(RelativeLayout.ALIGN_PARENT_LEFT); addRule(RelativeLayout.CENTER_VERTICAL); leftMargin = dp(30) })
-        shutterInner = View(this).apply { background = rounded(Color.WHITE, 30) }
+        shutterInner = View(this)
         val ring = FrameLayout(this).apply {
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.TRANSPARENT); setStroke(dp(4), Color.WHITE) }
-            addView(shutterInner, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER))
-            setOnClickListener { v -> v.animate().scaleX(0.9f).scaleY(0.9f).setDuration(80).withEndAction { v.animate().scaleX(1f).scaleY(1f).setDuration(120) }; onShutter() }
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.TRANSPARENT); setStroke(dp(3), Color.WHITE) }
+            addView(shutterInner, FrameLayout.LayoutParams(dp(62), dp(62), Gravity.CENTER))
+            setOnClickListener { v -> v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).withEndAction { v.animate().scaleX(1f).scaleY(1f).setDuration(120) }; onShutter() }
         }
-        row.addView(ring, RelativeLayout.LayoutParams(dp(78), dp(78)).apply { addRule(RelativeLayout.CENTER_IN_PARENT) })
-        row.addView(chip("⟲") { switchCam(if (camId == "1") "0" else "1") }.apply { textSize = 28f },
-            RelativeLayout.LayoutParams(-2, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_RIGHT); addRule(RelativeLayout.CENTER_VERTICAL); rightMargin = dp(30) })
+        row.addView(ring, RelativeLayout.LayoutParams(dp(80), dp(80)).apply { addRule(RelativeLayout.CENTER_IN_PARENT) })
+        row.addView(glyph("⟲") { switchCam(if (camId == "1") "0" else "1") }.apply { textSize = 28f },
+            RelativeLayout.LayoutParams(-2, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_RIGHT); addRule(RelativeLayout.CENTER_VERTICAL); rightMargin = dp(28) })
         bottom.addView(row, LinearLayout.LayoutParams(-1, dp(100)))
         root.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { bottomMargin = dp(24) })
 
@@ -258,17 +307,20 @@ class MainActivity : Activity() {
         root.addView(whiteFlash, FrameLayout.LayoutParams(-1, -1))
         buildViewer()
         setContentView(root)
-        modeViews.forEachIndexed { k, t -> t.setTextColor(if (k == mode) YEL else Color.WHITE) }
         buildDrawer(); refreshUi()
     }
 
     private fun refreshUi() = runOnUiThread {
-        flashChip.text = "⚡ " + listOf("OFF", "AUTO", "ON")[flash]
-        flashChip.setTextColor(if (flash > 0) YEL else Color.WHITE)
-        proChip.setTextColor(if (pro) YEL else Color.WHITE)
+        flashChip.text = "⚡ " + listOf("OFF", "AUTO", "ON")[flash]; paint(flashChip, flash > 0)
+        paint(proChip, pro)
         proPanel.visibility = if (pro) View.VISIBLE else View.GONE
-        shutterInner.background = rounded(if (mode == 0) Color.parseColor("#FF3B30") else Color.WHITE, 30)
+        shutterInner.background = rounded(if (mode == 0) Color.parseColor("#FF3B30") else Color.WHITE, 31)
         gridView.visibility = if (grid) View.VISIBLE else View.GONE
+        modeViews.forEachIndexed { k, t -> paintMode(t, k == mode) }
+        idChips.forEach { (id, t) -> paint(t, id == camId) }
+        lensChips.forEach { (id, t) -> paint(t, id == camId) }
+        lensRow.visibility = if (camId == "1" || mode == 0) View.GONE else View.VISIBLE
+        tv.scaleX = if (isFront()) -1f else 1f
     }
 
     private fun toggleDrawer() {
@@ -290,18 +342,19 @@ class MainActivity : Activity() {
     private fun buildDrawer() {
         drawer.removeAllViews()
         if (mode == 0) {
-            val qs = videoQualities()
-            if (vq >= qs.size) vq = 0
+            val qs = videoQualities(); if (vq >= qs.size) vq = 0
             drawer.addView(row(*qs.mapIndexed { i, q -> chip(q.second, i == vq) { vq = i; buildDrawer(); startSession() } }.toTypedArray()))
             drawer.addView(row(
                 chip("30 fps", vfps == 30) { vfps = 30; buildDrawer(); startSession() },
-                chip("60 fps", vfps == 60) { vfps = 60; buildDrawer(); startSession() }))
+                chip("60 fps", vfps == 60) { vfps = 60; buildDrawer(); startSession() },
+                chip("AI+", ai) { ai = !ai; buildDrawer(); restartPreview() }))
         } else {
             drawer.addView(row(
                 chip("48MP", fullRes) { fullRes = !fullRes; buildDrawer(); startSession() },
                 chip("RAW", raw) { raw = !raw; buildDrawer(); startSession() },
                 chip("HDR", hdr) { hdr = !hdr; buildDrawer(); restartPreview() },
                 chip("AI+", ai) { ai = !ai; buildDrawer(); restartPreview() },
+                chip("HQ+", hq) { hq = !hq; buildDrawer(); startSession() },
                 chip("BEAUTY", beauty) { beauty = !beauty; buildDrawer(); restartPreview() }))
             drawer.addView(row(
                 chip(listOf("4:3", "16:9", "1:1")[ratio]) { ratio = (ratio + 1) % 3; buildDrawer(); startSession() },
@@ -313,14 +366,11 @@ class MainActivity : Activity() {
 
     private fun setMode(i: Int) {
         if (recording || i == mode) return
-        val old = mode; mode = i
-        beauty = i == 2
-        modeViews.forEachIndexed { k, t -> t.setTextColor(if (k == i) YEL else Color.WHITE) }
-        refreshUi(); buildDrawer()
-        if ((old == 0) != (i == 0)) startSession() else restartPreview()
+        mode = i; beauty = i == 2
+        buildDrawer(); refreshUi(); startSession()
     }
 
-    // ---- Pro panel (zoom, EV, ISO, shutter, focus, camera IDs) ----
+    // ---- Pro panel ----
     private fun seek(label: String, init: Int, f: (Int) -> Unit): Pair<View, SeekBar> {
         val l = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         l.addView(TextView(this).apply { text = label; setTextColor(Color.WHITE); textSize = 12f }, LinearLayout.LayoutParams(dp(64), -2))
@@ -338,72 +388,114 @@ class MainActivity : Activity() {
 
     private fun buildPro() {
         val ids = LinearLayout(this)
-        ids.addView(TextView(this).apply { text = "ID  "; setTextColor(Color.GRAY) })
-        allIds().forEach { id -> ids.addView(chip(id) { switchCam(id) }) }
+        ids.addView(TextView(this).apply { text = "ID "; setTextColor(Color.GRAY); setPadding(dp(4), 0, dp(4), 0) })
+        allIds().forEach { id -> val c = chip(id) { switchCam(id) }; idChips[id] = c; ids.addView(c) }
         ids.addView(chip("KEYS") { showKeys() })
-        ids.addView(chip("MANUAL", false) { t -> manual = !manual; t.setTextColor(if (manual) YEL else Color.WHITE); restartPreview() })
+        ids.addView(chip("MANUAL") { t -> manual = !manual; if (manual) syncManual(); paint(t, manual); restartPreview() })
         proPanel.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(ids) })
         val z = seek("ZOOM", 0) { p -> val (a, b) = zoomRange(); setZoom(a * Math.pow((b / a).toDouble(), p / 100.0).toFloat(), false) }
         zoomSeek = z.second
         proPanel.addView(z.first)
         proPanel.addView(seek("EV", evPct) { evPct = it }.first)
-        proPanel.addView(seek("ISO", isoPct) { isoPct = it }.first)
-        proPanel.addView(seek("SHUTTER", expPct) { expPct = it }.first)
+        val si = seek("ISO", isoPct) { isoPct = it }; isoSeek = si.second; proPanel.addView(si.first)
+        val se = seek("SHUTTER", expPct) { expPct = it }; expSeek = se.second; proPanel.addView(se.first)
         proPanel.addView(seek("FOCUS", focusPct) { focusPct = it }.first)
+    }
+
+    private fun syncManual() {
+        try {
+            val ch = chars(); val sr = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return
+            if (lastIso > 0 && lastExp > 0) {
+                isoPct = (Math.log(lastIso.toDouble() / sr.lower) / Math.log(sr.upper.toDouble() / sr.lower) * 100).toInt().coerceIn(0, 100)
+                expPct = (Math.log(lastExp / 500_000.0) / Math.log(2.0) * 10).toInt().coerceIn(0, 100)
+                runOnUiThread { isoSeek?.progress = isoPct; expSeek?.progress = expPct }
+            }
+        } catch (e: Exception) { errOnce("syncManual: $e") }
     }
 
     private fun allIds(): List<String> {
         val s = linkedSetOf<String>(); s += cm.cameraIdList
-        for (i in 0..40) try { cm.getCameraCharacteristics(i.toString()); s += i.toString() } catch (_: Exception) {}
+        for (i in 0..70) try { cm.getCameraCharacteristics(i.toString()); s += i.toString() } catch (_: Exception) {}
         for (id in cm.cameraIdList) try { s += cm.getCameraCharacteristics(id).physicalCameraIds } catch (_: Exception) {}
         return s.toList()
     }
 
-    private fun zoomRange(): Pair<Float, Float> {
-        if (Build.VERSION.SDK_INT >= 30) try {
-            val r = chars().get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            if (r != null) return r.lower to r.upper
-        } catch (_: Exception) {}
-        return 1f to 1f
-    }
+    private fun zoomRange(): Pair<Float, Float> = try { 1f to (chars().get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f) } catch (e: Exception) { 1f to 1f }
     private fun setZoom(z: Float, syncSeek: Boolean = true) {
         val (a, b) = zoomRange(); zoom = z.coerceIn(a, b)
         if (syncSeek && b > a) { val p = (Math.log((zoom / a).toDouble()) / Math.log((b / a).toDouble()) * 100).toInt(); runOnUiThread { zoomSeek?.progress = p } }
         restartPreview()
     }
+    // zoom is applied as a centered crop region (works on every HAL, preview AND photo)
+    private fun cropFor(ch: CameraCharacteristics): Rect {
+        val a = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!
+        if (zoom <= 1.001f) return Rect(a)
+        val w = (a.width() / zoom).toInt() and 1.inv(); val h = (a.height() / zoom).toInt() and 1.inv()
+        val l = a.left + (a.width() - w) / 2; val t = a.top + (a.height() - h) / 2
+        return Rect(l, t, l + w, t + h)
+    }
 
-    // ---- settings / logs (errors live here, not on the main screen) ----
+    // ---- settings / logs ----
     private fun showSettings() {
-        val opts = arrayOf("Logs / Errors", "Vendor keys", "Open ROM camera (MIUI)")
+        val opts = arrayOf("Logs / Errors", "Vendor keys", "Export camera info (txt)", "Open ROM camera")
         AlertDialog.Builder(this).setTitle("Settings").setItems(opts) { _, i ->
             when (i) {
                 0 -> dialog("Logs / Errors", if (errors.isEmpty()) "No errors" else errors.toString())
                 1 -> showKeys()
-                2 -> try {
-                    val it = packageManager.getLaunchIntentForPackage("com.android.camera") ?: Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
-                    startActivity(it)
+                2 -> exportInfo()
+                3 -> try {
+                    startActivity(packageManager.getLaunchIntentForPackage("com.android.camera") ?: Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
                 } catch (e: Exception) { err("rom camera: $e"); toast("Not available") }
             }
         }.show()
     }
     private fun showKeys() = try {
-        val k = chars().availableCaptureRequestKeys.map { it.name }.filter { it.contains("xiaomi", true) || it.contains("mtk", true) }
+        val k = chars().availableCaptureRequestKeys.map { it.name }.filter { it.contains("xiaomi", true) || it.contains("mediatek", true) }
         dialog("Vendor keys (cam $camId)", k.sorted().joinToString("\n").ifEmpty { "none exposed" })
     } catch (e: Exception) { err("keys: $e") }
     private fun dialog(t: String, m: String) = runOnUiThread {
         val v = TextView(this).apply { text = m; textSize = 12f; setPadding(dp(16), dp(8), dp(16), dp(8)); setTextIsSelectable(true) }
         AlertDialog.Builder(this).setTitle(t).setView(ScrollView(this).apply { addView(v) }).setPositiveButton("OK", null).show()
     }
+    private fun exportInfo() = bg.post {
+        try {
+            val sb = StringBuilder("InfinityCam ${Build.MODEL} Android ${Build.VERSION.RELEASE}\n\n== Errors\n").append(errors)
+            for (id in allIds()) try {
+                val ch = cm.getCameraCharacteristics(id); val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                sb.append("\n== cam $id facing=${ch.get(CameraCharacteristics.LENS_FACING)} sensorOri=${ch.get(CameraCharacteristics.SENSOR_ORIENTATION)}")
+                sb.append(" pixel=${ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)} maxZoom=${ch.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)}\n")
+                sb.append("caps=${ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.joinToString()}\n")
+                sb.append("JPEG: ${map?.getOutputSizes(ImageFormat.JPEG)?.joinToString { "${it.width}x${it.height}" }}\n")
+                sb.append("RAW: ${map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.joinToString { "${it.width}x${it.height}" }}\n")
+                sb.append("vendor keys: ${ch.availableCaptureRequestKeys.map { it.name }.filter { it.contains("xiaomi") || it.contains("mediatek") }.sorted().joinToString()}\n")
+            } catch (e: Exception) { sb.append("\n== cam $id not accessible: ${e.message}\n") }
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "infinitycam_info_${stamp()}.txt")
+                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain"); put(MediaStore.MediaColumns.RELATIVE_PATH, "Download")
+            }
+            val u = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)!!
+            contentResolver.openOutputStream(u)!!.use { it.write(sb.toString().toByteArray()) }
+            toast("Saved to Downloads")
+        } catch (e: Exception) { err("export: $e") }
+    }
 
     // ================= Camera =================
     private fun chars() = cm.getCameraCharacteristics(camId)
+    private fun isFront() = try { chars().get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT } catch (e: Exception) { false }
     private fun hasPerm(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+    private fun jpegOrientation(): Int {
+        val so = chars().get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val d = if (isFront()) -devRot else devRot
+        return (so + d + 360) % 360
+    }
 
     private fun closeCam() {
         try { sess?.close(); cam?.close(); jpegReader?.close(); rawReader?.close(); rawImage?.close(); recorder?.release() } catch (_: Exception) {}
         sess = null; cam = null; recorder = null; rawImage = null; rawResult = null
     }
-    private fun switchCam(id: String) { camId = id; keyCache = null; closeCam(); openCam() }
+    private fun switchCam(id: String) = bg.post {
+        camId = id; keyCache = null; zoom = 1f; seenErr.clear(); closeCam(); refreshUi(); openCam()
+    }
 
     private fun openCam() {
         if (!hasPerm(Manifest.permission.CAMERA) || !tv.isAvailable) return
@@ -411,7 +503,7 @@ class MainActivity : Activity() {
         opening = true; infoLogged = false
         try {
             cm.openCamera(camId, object : CameraDevice.StateCallback() {
-                override fun onOpened(c: CameraDevice) { opening = false; cam = c; startSession() }
+                override fun onOpened(c: CameraDevice) { opening = false; cam = c; startSessionImpl() }
                 override fun onDisconnected(c: CameraDevice) { opening = false; c.close(); if (cam === c) cam = null }
                 override fun onError(c: CameraDevice, e: Int) { opening = false; c.close(); if (cam === c) cam = null; err("open $camId error $e") }
             }, bg)
@@ -420,11 +512,17 @@ class MainActivity : Activity() {
 
     private fun applyAspect(pv: Size) = runOnUiThread {
         val w = resources.displayMetrics.widthPixels
-        stage.layoutParams = FrameLayout.LayoutParams(w, w * pv.width / pv.height, Gravity.TOP).apply { topMargin = dp(84) }
+        val maxH = resources.displayMetrics.heightPixels - dp(96) - dp(235)
+        var h = w * pv.width / pv.height; var ww = w
+        if (h > maxH) { h = maxH; ww = h * pv.height / pv.width }
+        stage.layoutParams = FrameLayout.LayoutParams(ww, h, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(96) }
     }
     private fun area(s: Size) = s.width.toLong() * s.height
+    private fun near(s: Size, rw: Int, rh: Int) = Math.abs(s.width.toFloat() / s.height - rw.toFloat() / rh) < 0.012f
+    private fun burstN() = if (mode == 3) 8 else if (hq && mode != 0) 5 else 1
 
-    private fun startSession() {
+    private fun startSession() { bg.post { startSessionImpl() } }
+    private fun startSessionImpl() {
         val c = cam ?: return
         try {
             sess?.close(); sess = null
@@ -445,21 +543,24 @@ class MainActivity : Activity() {
                 jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null
             } else {
                 recorder?.release(); recorder = null
+                val n = burstN()
                 val jpegs = map.getOutputSizes(ImageFormat.JPEG).toList()
                 if (!infoLogged) { infoLogged = true; err("INFO cam $camId JPEG sizes: " + jpegs.joinToString { "${it.width}x${it.height}" }) }
                 val rw = if (ratio == 1) 16 else if (ratio == 2) 1 else 4
                 val rh = if (ratio == 1) 9 else if (ratio == 2) 1 else 3
-                val cs = if (fullRes && ratio == 0) Size(8000, 6000)
-                    else jpegs.filter { it.width * rh == it.height * rw }.maxByOrNull { area(it) } ?: jpegs.maxByOrNull { area(it) }!!
-                val pv = map.getOutputSizes(SurfaceTexture::class.java).filter { it.width * rh == it.height * rw && it.width <= 1920 }
+                val full = fullRes && ratio == 0 && n == 1
+                val cs = if (full) Size(8000, 6000)
+                    else jpegs.filter { near(it, rw, rh) }.maxByOrNull { area(it) } ?: jpegs.maxByOrNull { area(it) }!!
+                val pv = map.getOutputSizes(SurfaceTexture::class.java).filter { near(it, rw, rh) && it.width <= 1920 }
                     .maxByOrNull { it.width } ?: Size(1280, 960)
                 st.setDefaultBufferSize(pv.width, pv.height); applyAspect(pv)
                 prevSurface = Surface(st); outs += prevSurface!!
                 jpegReader?.close()
-                jpegReader = ImageReader.newInstance(cs.width, cs.height, ImageFormat.JPEG, 2).also { it.setOnImageAvailableListener({ r -> saveJpeg(r) }, bg) }
+                jpegReader = ImageReader.newInstance(cs.width, cs.height, ImageFormat.JPEG, if (n > 1) 6 else 2)
+                    .also { it.setOnImageAvailableListener({ r -> saveJpeg(r) }, bg) }
                 outs += jpegReader!!.surface
                 rawReader?.close(); rawReader = null
-                if (raw) {
+                if (raw && n == 1) {
                     val hasRaw = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
                     val rs = map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { area(it) }
                     if (hasRaw && rs != null) {
@@ -469,12 +570,12 @@ class MainActivity : Activity() {
                 }
             }
             c.createCaptureSession(outs, object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) { sess = s; restartPreview() }
+                override fun onConfigured(s: CameraCaptureSession) { sess = s; restartPreviewImpl() }
                 override fun onConfigureFailed(s: CameraCaptureSession) {
                     err("configure failed (mode=$mode fullRes=$fullRes raw=$raw cam=$camId)")
                     if (mode != 0) {
                         if (rawReader != null) raw = false else if (fullRes) fullRes = false else return
-                        runOnUiThread { buildDrawer() }; startSession()
+                        runOnUiThread { buildDrawer() }; startSessionImpl()
                     }
                 }
             }, bg)
@@ -495,28 +596,31 @@ class MainActivity : Activity() {
         r.setVideoSize(p.videoFrameWidth, p.videoFrameHeight)
         r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
         if (audio) { r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); r.setAudioEncodingBitRate(p.audioBitRate); r.setAudioSamplingRate(p.audioSampleRate) }
-        r.setOrientationHint(chars().get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
+        r.setOrientationHint(jpegOrientation())
         r.prepare(); recorder = r
     }
 
-    // ---- vendor keys (found by name from the HAL) ----
+    // ---- vendor keys ----
     private fun keyNames(): List<String> {
         keyCache?.let { if (it.first == camId) return it.second }
         val l = chars().availableCaptureRequestKeys.map { it.name }; keyCache = camId to l; return l
     }
-    private fun vset(b: CaptureRequest.Builder, suffix: String, v: Any) {
+    private fun vfull(b: CaptureRequest.Builder, name: String, v: Any) {
         try {
-            val n = keyNames().firstOrNull { it.endsWith(".$suffix") } ?: "xiaomi.$suffix"
             when (v) {
-                is Byte -> b.set(CaptureRequest.Key(n, Byte::class.java), v)
-                is Int -> b.set(CaptureRequest.Key(n, Int::class.java), v)
+                is Byte -> b.set(CaptureRequest.Key(name, Byte::class.javaObjectType), v)
+                is Int -> b.set(CaptureRequest.Key(name, Int::class.javaObjectType), v)
             }
-        } catch (e: Exception) { errOnce("vendor key $suffix: ${e.message}") }
+        } catch (e: Exception) { errOnce("vendor key $name: ${e.message}") }
+    }
+    private fun vset(b: CaptureRequest.Builder, suffix: String, v: Any) {
+        val n = try { keyNames().firstOrNull { it.endsWith(".$suffix") } } catch (e: Exception) { null } ?: "xiaomi.$suffix"
+        vfull(b, n, v)
     }
 
     private fun common(b: CaptureRequest.Builder, still: Boolean) {
         val ch = chars()
-        if (Build.VERSION.SDK_INT >= 30) ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.coerceIn(it.lower, it.upper)) }
+        b.set(CaptureRequest.SCALER_CROP_REGION, cropFor(ch))
         focusRegion?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)); b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
         val minFd = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         if (manual && minFd > 0f) {
@@ -526,38 +630,46 @@ class MainActivity : Activity() {
         val sr = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE); val er = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         if (manual && sr != null && er != null) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            b.set(CaptureRequest.SENSOR_SENSITIVITY, sr.lower + (sr.upper - sr.lower) * isoPct / 100)
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ((500_000.0 * Math.pow(2.0, expPct / 10.0)).toLong()).coerceIn(er.lower, er.upper))
+            val iso = (sr.lower * Math.pow(sr.upper.toDouble() / sr.lower, isoPct / 100.0)).toInt().coerceIn(sr.lower, sr.upper)
+            var exp = ((500_000.0 * Math.pow(2.0, expPct / 10.0)).toLong()).coerceIn(er.lower, er.upper)
+            if (!still) exp = exp.coerceAtMost(100_000_000L)          // keep live preview smooth
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+            val maxFd = ch.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 200_000_000L
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 33_333_333L).coerceAtMost(maxFd))
         } else {
             b.set(CaptureRequest.CONTROL_AE_MODE, if (still && flash == 1) CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
                 else if (still && flash == 2) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CaptureRequest.CONTROL_AE_MODE_ON)
             ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { r ->
                 val e = (evPct - 50) / 50f; b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (if (e >= 0) e * r.upper else -e * r.lower).toInt())
             }
-            if (mode != 0 && hdr && ch.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true) {
-                b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_USE_SCENE_MODE)
-                b.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_HDR)
-            }
         }
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
         if (!still && flash == 2) b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
-        if (still && ai) { b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY); b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY) }
+        if (still) {
+            if (ch.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)?.contains(2) == true) b.set(CaptureRequest.TONEMAP_MODE, 2)
+            if (ch.get(CameraCharacteristics.SHADING_AVAILABLE_MODES)?.contains(2) == true) b.set(CaptureRequest.SHADING_MODE, 2)
+            if (ch.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)?.contains(2) == true) b.set(CaptureRequest.HOT_PIXEL_MODE, 2)
+            if (ai) { b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY); b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY) }
+        }
         if (mode == 0 && vfps == 60) {
             val fr = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             if (fr?.contains(Range(60, 60)) == true) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60)) else errOnce("60fps range not available")
         }
-        vset(b, "hdr.enabled", (if (hdr) 1 else 0).toByte())
-        vset(b, "mfnr.enabled", (if (ai) 1 else 0).toByte())
-        vset(b, "swmf.enabled", (if (ai) 1 else 0).toByte())
-        vset(b, "depurple.enabled", (if (ai) 1 else 0).toByte())
+        // real MediaTek keys found in this HAL (values: mfbmode 0 off / 1 MFNR / 2 AIS / 255 auto)
+        vfull(b, "com.mediatek.hdrfeature.hdrMode", if (hdr && mode != 0 && !manual) 1 else 0)
+        vfull(b, "com.mediatek.mfnrfeature.mfbmode", if (ai && still && !manual) 255 else 0)
+        if (mode == 0) vfull(b, "com.mediatek.nrfeature.3dnrmode", if (ai) 1 else 0)
         if (beauty) { vset(b, "beauty.skinSmoothRatio", 40); vset(b, "beauty.slimFaceRatio", 20); vset(b, "beauty.enlargeEyeRatio", 20) }
     }
 
-    private fun restartPreview() {
+    private fun restartPreview() { bg.post { restartPreviewImpl() } }
+    private fun restartPreviewImpl() {
         val c = cam ?: return; val s = sess ?: return; val ps = prevSurface ?: return
         try {
             val b = c.createCaptureRequest(if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
             b.addTarget(ps); if (recording) recorder?.let { b.addTarget(it.surface) }
-            common(b, false); s.setRepeatingRequest(b.build(), null, bg)
+            common(b, false); s.setRepeatingRequest(b.build(), prevCb, bg)
         } catch (e: Exception) { errOnce("preview: $e") }
     }
 
@@ -567,24 +679,28 @@ class MainActivity : Activity() {
             focusRing.scaleX = 1.4f; focusRing.scaleY = 1.4f; focusRing.alpha = 1f
             focusRing.animate().scaleX(1f).scaleY(1f).setDuration(250).withEndAction { focusRing.animate().alpha(0f).setStartDelay(600).setDuration(300) }
         }
-        try {
-            val ch = chars(); val act = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-            val so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            val nx = x / tv.width; val ny = y / tv.height
-            val (sx, sy) = if (so == 90) ny to (1 - nx) else if (so == 270) (1 - ny) to nx else nx to ny
-            val cx = (act.left + sx * act.width()).toInt(); val cy = (act.top + sy * act.height()).toInt(); val h = act.width() / 12
-            focusRegion = MeteringRectangle(Rect((cx - h).coerceAtLeast(act.left), (cy - h).coerceAtLeast(act.top), (cx + h).coerceAtMost(act.right - 1), (cy + h).coerceAtMost(act.bottom - 1)), 1000)
-            val c = cam ?: return; val s = sess ?: return; val ps = prevSurface ?: return
-            val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW); b.addTarget(ps); common(b, false)
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            s.capture(b.build(), null, bg); restartPreview(); snd.play(MediaActionSound.FOCUS_COMPLETE)
-        } catch (e: Exception) { errOnce("focus: $e") }
+        bg.post {
+            try {
+                val ch = chars(); val crop = cropFor(ch)
+                val so = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                var nx = x / tv.width; val ny = y / tv.height
+                if (isFront()) nx = 1 - nx
+                val (sx, sy) = if (so == 90) ny to (1 - nx) else if (so == 270) (1 - ny) to nx else nx to ny
+                val cx = (crop.left + sx * crop.width()).toInt(); val cy = (crop.top + sy * crop.height()).toInt(); val h = crop.width() / 12
+                val act = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!
+                focusRegion = MeteringRectangle(Rect((cx - h).coerceAtLeast(act.left), (cy - h).coerceAtLeast(act.top), (cx + h).coerceAtMost(act.right - 1), (cy + h).coerceAtMost(act.bottom - 1)), 1000)
+                val c = cam ?: return@post; val s = sess ?: return@post; val ps = prevSurface ?: return@post
+                val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW); b.addTarget(ps); common(b, false)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                s.capture(b.build(), null, bg); restartPreviewImpl(); snd.play(MediaActionSound.FOCUS_COMPLETE)
+            } catch (e: Exception) { errOnce("focus: $e") }
+        }
     }
 
     // ================= shutter / capture / video =================
     private fun onShutter() {
         if (viewer.visibility == View.VISIBLE || counting) return
-        if (mode == 0) { if (recording) stopRecording(true) else startRecording(); return }
+        if (mode == 0) { if (recording) stopRecording(true) else bg.post { startRecording() }; return }
         if (timer == 0) { capture(); return }
         var n = timer; counting = true
         val r = object : Runnable {
@@ -599,21 +715,50 @@ class MainActivity : Activity() {
     }
 
     private fun capture() {
+        bg.post {
+            val c = cam ?: return@post; val s = sess ?: return@post; val ps = prevSurface ?: return@post
+            if (manual) { doCapture(); return@post }
+            try {   // let AF + AE settle first
+                val b = c.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW); b.addTarget(ps); common(b, false)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                s.capture(b.build(), null, bg)
+                bg.postDelayed({ doCapture() }, 800)
+            } catch (e: Exception) { errOnce("precapture: $e"); doCapture() }
+        }
+    }
+
+    private fun buildStill(c: CameraDevice, jr: ImageReader, n: Int): CaptureRequest {
+        val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE); b.addTarget(jr.surface)
+        if (n == 1) rawReader?.let { b.addTarget(it.surface) }
+        common(b, true)
+        b.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
+        b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+        if (mode == 3) chars().get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.firstOrNull { it.lower <= 10 && it.upper <= 10 }?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        if (n == 1 && fullRes && ratio == 0) { vset(b, "superResolution.enabled", 1.toByte()); vset(b, "remosaic.enabled", 1.toByte()) }
+        return b.build()
+    }
+
+    private fun doCapture() {
         val c = cam ?: return; val s = sess ?: return; val jr = jpegReader ?: return
         try {
-            val b = c.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE); b.addTarget(jr.surface); rawReader?.let { b.addTarget(it.surface) }
-            common(b, true)
-            b.set(CaptureRequest.JPEG_ORIENTATION, chars().get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90)
-            b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
-            if (fullRes && ratio == 0) { vset(b, "superResolution.enabled", 1.toByte()); vset(b, "remosaic.enabled", 1.toByte()) }
+            val n = burstN()
             snd.play(MediaActionSound.SHUTTER_CLICK)
-            runOnUiThread { whiteFlash.alpha = 0.7f; whiteFlash.animate().alpha(0f).setDuration(160) }
-            s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(se: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) { rawResult = res; tryDng() }
+            runOnUiThread { whiteFlash.alpha = 0.6f; whiteFlash.animate().alpha(0f).setDuration(160) }
+            val cb = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(se: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) { if (n == 1) { rawResult = res; tryDng() } }
                 override fun onCaptureFailed(se: CameraCaptureSession, r: CaptureRequest, f: CaptureFailure) { err("capture failed reason=${f.reason}") }
-            }, bg)
-        } catch (e: Exception) { err("capture: $e") }
+            }
+            if (n > 1) {
+                synchronized(burstBuf) { burstBuf.clear(); burstTarget = n }
+                showProc(true)
+                s.captureBurst((0 until n).map { buildStill(c, jr, n) }, cb, bg)
+            } else s.capture(buildStill(c, jr, 1), cb, bg)
+        } catch (e: Exception) { err("capture: $e"); showProc(false) }
     }
+
+    private fun showProc(on: Boolean) = runOnUiThread { procTv.visibility = if (on) View.VISIBLE else View.GONE }
 
     private fun insertMedia(name: String, mime: String, video: Boolean): Uri? {
         val cv = ContentValues().apply {
@@ -622,16 +767,36 @@ class MainActivity : Activity() {
         }
         return contentResolver.insert(if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv)
     }
+    private fun writeJpeg(bytes: ByteArray, label: String) {
+        val uri = insertMedia("IMG_${stamp()}.jpg", "image/jpeg", false)!!
+        contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
+        toast("Saved $label"); refreshThumb()
+    }
 
     private fun saveJpeg(r: ImageReader) {
         try {
-            val img = r.acquireLatestImage() ?: return
+            val img = r.acquireNextImage() ?: return
             val buf = img.planes[0].buffer; val bytes = ByteArray(buf.remaining()); buf.get(bytes)
             val w = img.width; val h = img.height; img.close()
-            val uri = insertMedia("IMG_${stamp()}.jpg", "image/jpeg", false)!!
-            contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
-            toast("Saved ${w}x$h"); refreshThumb()
+            if (burstTarget > 1) {
+                var frames: List<ByteArray>? = null
+                synchronized(burstBuf) {
+                    burstBuf.add(bytes)
+                    if (burstBuf.size >= burstTarget) { frames = ArrayList(burstBuf); burstBuf.clear(); burstTarget = 0 }
+                }
+                frames?.let { f -> Thread { finishBurst(f) }.start() }
+                return
+            }
+            writeJpeg(bytes, "${w}x$h")
         } catch (e: Exception) { err("save: $e") }
+    }
+
+    private fun finishBurst(frames: List<ByteArray>) {
+        try {
+            val merged = try { Merge.merge(frames) } catch (t: Throwable) { err("merge: $t"); null }
+            writeJpeg(merged ?: frames.maxByOrNull { it.size }!!, "HQ ×${frames.size}")
+        } catch (e: Exception) { err("burst save: $e") }
+        showProc(false)
     }
 
     private fun onRaw(r: ImageReader) { try { rawImage?.close(); rawImage = r.acquireNextImage(); tryDng() } catch (e: Exception) { err("raw: $e") } }
@@ -639,7 +804,8 @@ class MainActivity : Activity() {
         val img = rawImage ?: return; val res = rawResult ?: return
         try {
             val uri = insertMedia("IMG_${stamp()}.dng", "image/x-adobe-dng", false)!!
-            val dc = DngCreator(chars(), res); dc.setOrientation(6)
+            val dc = DngCreator(chars(), res)
+            dc.setOrientation(when (jpegOrientation()) { 90 -> 6; 180 -> 3; 270 -> 8; else -> 1 })
             contentResolver.openOutputStream(uri)!!.use { dc.writeImage(it, img) }
             dc.close(); toast("RAW saved")
         } catch (e: Exception) { err("dng: $e") }
@@ -649,7 +815,7 @@ class MainActivity : Activity() {
     private fun startRecording() {
         val r = recorder ?: return
         try {
-            recording = true; restartPreview(); r.start(); snd.play(MediaActionSound.START_VIDEO_RECORDING)
+            recording = true; restartPreviewImpl(); r.start(); snd.play(MediaActionSound.START_VIDEO_RECORDING)
             recStart = System.currentTimeMillis()
             runOnUiThread { recTv.visibility = View.VISIBLE; shutterInner.animate().scaleX(0.6f).scaleY(0.6f).setDuration(150) }
             val t = object : Runnable { override fun run() {
@@ -710,7 +876,7 @@ class MainActivity : Activity() {
         } catch (_: Exception) {}
     }
 
-    // ================= Gallery (thumbnail + in-app viewer) =================
+    // ================= Gallery =================
     private fun queryMedia(): List<Media> {
         val out = mutableListOf<Media>()
         try {
@@ -742,7 +908,7 @@ class MainActivity : Activity() {
         viewer.addView(vVid, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), dp(30), dp(8), dp(8)); setBackgroundColor(0x66000000) }
         vCount = TextView(this).apply { setTextColor(Color.WHITE); gravity = Gravity.CENTER }
-        bar.addView(chip("✕") { closeViewer() }); bar.addView(vCount, LinearLayout.LayoutParams(0, -2, 1f))
+        bar.addView(glyph("✕") { closeViewer() }); bar.addView(vCount, LinearLayout.LayoutParams(0, -2, 1f))
         bar.addView(chip("SHARE") { shareCurrent() })
         viewer.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         val sgd = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
